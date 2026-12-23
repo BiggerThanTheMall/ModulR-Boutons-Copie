@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Modulr – Boutons Copie Rapide
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      2.0.2
+// @version      2.0.3
 // @description  Boutons de copie discrets : email, téléphone, adresse, devis, contrats
 // @author       LTOA
 // @match        https://courtage.modulr.fr/fr/scripts/clients/clients_card.php*
@@ -53,31 +53,60 @@
             margin-left: 8px;
             vertical-align: middle;
         }
-        .modulr-addr-btns .modulr-copy-btn {
-            margin-left: 0;
+        .modulr-addr-btns button.modulr-copy-btn {
+            width:auto;min-width:30px;gap:4px;padding-inline:6px;margin:0;
+            font:inherit;font-weight:500;font-size:12px;line-height:1;
+            background:var(--mdr-color-surface-alt,#f3f6f8);
+            color:var(--mdr-color-text,#233b4d);
+        }
+        .modulr-addr-btns .modulr-copy-btn .fa {font-size:11px}
+        .modulr-addr-btns button.modulr-copy-btn.copied {color:var(--mdr-color-success,#14804a)}
+        .modulr-addr-btns button.modulr-copy-btn:is(:hover,:focus-visible) {
+            background:var(--mdr-color-primary-soft,#d2dae0);
         }
     `);
 
     // ========== FONCTIONS ==========
-    function copyToClipboard(text) {
-        if (typeof GM_setClipboard !== 'undefined') {
-            GM_setClipboard(text, 'text');
-            return true;
+    async function copyToClipboard(text) {
+        // Ne jamais relire le presse-papiers de l'utilisateur.
+        try {
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch { /* Tampermonkey peut disposer de sa propre permission. */ }
+        if (typeof GM_setClipboard === 'function') {
+            return new Promise((resolve,reject) => {
+                const timer = setTimeout(() => resolve(false), 1800);
+                try {
+                    const result = GM_setClipboard(text, 'text', () => {
+                        clearTimeout(timer);
+                        resolve(true);
+                    });
+                    if (result?.then) result.then(() => {clearTimeout(timer);resolve(true);}, reject);
+                } catch (error) { clearTimeout(timer);reject(error); }
+            });
         }
-        const textarea = document.createElement('textarea');
-        textarea.value = text;
-        textarea.style.cssText = 'position:fixed;opacity:0;';
-        document.body.appendChild(textarea);
-        textarea.select();
-        const success = document.execCommand('copy');
-        document.body.removeChild(textarea);
-        return success;
+        const field = document.createElement('textarea');
+        field.value = text;
+        field.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+        field.readOnly = true;
+        const previous = document.activeElement;
+        document.body.appendChild(field);
+        try {
+            field.select();
+            return document.execCommand('copy');
+        } finally {
+            field.remove();
+            previous?.focus?.({preventScroll:true});
+        }
     }
 
     function showTooltip(element, message) {
         const rect = element.getBoundingClientRect();
         const tooltip = document.createElement('div');
         tooltip.className = 'modulr-copy-tooltip';
+        tooltip.setAttribute('role','status');
         tooltip.textContent = message;
         document.body.appendChild(tooltip);
         tooltip.style.left = (rect.left + rect.width/2 - 25) + 'px';
@@ -102,6 +131,10 @@
     function ltoaAddress(node) {
         const lines = ltoaLines(node);
         if (/^france$/i.test(lines.at(-1) || '')) lines.pop();
+        // Certaines adresses séparent la commune du code par un saut de ligne.
+        if (/^\d{5}$/.test(lines.at(-2) || '') && /^[\p{L}][\p{L} .’'()-]*(?:\s+CEDEX\s*\d*)?$/iu.test(lines.at(-1) || '')) {
+            lines.splice(-2,2,lines.slice(-2).join(' '));
+        }
         const matches = lines.map(s => s.match(/^(\d{5})\s+(.+)$/u)).filter(Boolean);
         const postal = matches.length === 1 && matches[0][0] === lines.at(-1) &&
             /[\p{L}]/u.test(matches[0][2]) ? matches[0] : null;
@@ -128,15 +161,17 @@
         const glyph = document.createElement('span');
         glyph.className = 'fa fa-' + icon;
         btn.append(glyph);
-        btn.addEventListener('click', e => {
+        btn.addEventListener('click', async e => {
             e.preventDefault();
             e.stopPropagation();
             const text = read();
             try {
-                if (!text || !copyToClipboard(text)) return showTooltip(btn, 'Copie impossible');
+                if (!text) return showTooltip(btn, 'Valeur indisponible');
+                if (!await copyToClipboard(text)) return showTooltip(btn, 'Copie non confirmée');
             } catch {
                 return showTooltip(btn, 'Copie impossible');
             }
+            if (!btn.isConnected) return;
             btn.classList.add('copied');
             glyph.className = 'fa fa-check';
             showTooltip(btn, 'Copié !');
@@ -187,6 +222,7 @@
         for (const [part,title,icon,read] of buttons) {
             const btn = createCopyBtn(() => el.isConnected ? read(ltoaAddress(el)) : '', title, icon);
             btn.dataset.part = part;
+            btn.append({full:'Adresse',street:'Rue',cp:'CP',city:'Ville'}[part]);
             group.append(btn);
         }
         slots.set(el, group);
