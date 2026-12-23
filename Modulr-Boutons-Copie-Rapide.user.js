@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Modulr – Boutons Copie Rapide
 // @namespace    https://github.com/BiggerThanTheMall/tampermonkey-ltoa
-// @version      2.0.1
+// @version      2.0.2
 // @description  Boutons de copie discrets : email, téléphone, adresse, devis, contrats
 // @author       LTOA
 // @match        https://courtage.modulr.fr/fr/scripts/clients/clients_card.php*
@@ -16,45 +16,24 @@
 (function() {
     'use strict';
 
-    let isProcessing = false;
-
     // ========== STYLES ==========
     GM_addStyle(`
-        .modulr-copy-btn {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            width: 18px;
-            height: 18px;
-            margin-left: 4px;
-            padding: 0;
-            border: none;
-            border-radius: 3px;
-            background: transparent;
-            color: #688396;
-            cursor: pointer;
-            opacity: 0.4;
-            transition: all 0.2s ease;
-            vertical-align: middle;
-            font-size: 11px;
-            flex-shrink: 0;
+        button.modulr-copy-btn {
+            display:inline-flex;align-items:center;justify-content:center;vertical-align:middle;
+            box-sizing:border-box;min-width:0;width:24px;height:24px;min-height:0;
+            margin-inline-start:4px;padding:0;border:0;border-radius:var(--mdr-radius-sm,6px);
+            background:transparent;color:var(--mdr-color-text-muted,#56616e);cursor:pointer;
+            font-size:13px;line-height:1;flex-shrink:0;
         }
-        .modulr-copy-btn:hover {
-            opacity: 1;
-            background: rgba(104, 131, 150, 0.15);
-            color: #215c7f;
+        button.modulr-copy-btn:is(:hover,:focus-visible) {
+            background:var(--mdr-color-primary-soft,#d2dae0);color:var(--mdr-color-text,#131f2e);
         }
-        .modulr-copy-btn:active {
-            transform: scale(0.9);
-        }
-        .modulr-copy-btn.copied {
-            opacity: 1;
-            color: #28a745;
-        }
+        button.modulr-copy-btn:focus-visible {outline:2px solid var(--mdr-color-primary,#688396)}
+        button.modulr-copy-btn.copied {color:var(--mdr-color-success,#14804a)}
         .modulr-copy-tooltip {
             position: fixed;
             padding: 5px 10px;
-            background: #215c7f;
+            background:var(--mdr-color-text,#131f2e);
             color: white;
             font-size: 11px;
             border-radius: 4px;
@@ -69,25 +48,13 @@
         }
         .modulr-addr-btns {
             display: inline-flex;
-            gap: 3px;
+            gap: 2px;
+            flex-wrap:wrap;max-width:100%;
             margin-left: 8px;
             vertical-align: middle;
         }
         .modulr-addr-btns .modulr-copy-btn {
             margin-left: 0;
-        }
-        /* Fix pour éviter le retour à la ligne sur email/tel */
-        .vcard_bottom_line li {
-            display: flex !important;
-            align-items: center !important;
-            flex-wrap: nowrap !important;
-        }
-        .vcard_bottom_line li a {
-            flex-shrink: 1;
-            min-width: 0;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
         }
     `);
 
@@ -122,212 +89,152 @@
         }, 1000);
     }
 
-    // Nettoyer le texte (enlever l'âge "XX ans" à la fin)
-function cleanText(text) {
-    let cleaned = text.trim().replace(/\s+/g, ' ');
-    // Si c'est une date JJ/MM/AAAA, extraire seulement la date
-    const dateMatch = cleaned.match(/^(\d{2}\/\d{2}\/\d{4})/);
-    if (dateMatch) return dateMatch[1];
-    // Sinon enlever "XX ans" à la fin
-    cleaned = cleaned.replace(/\s+\d{1,3}\s*ans?\s*$/i, '');
-    return cleaned.trim();
-
+    // Work on a clone, including when the page was parsed with DOMParser.
+    function ltoaLines(node) {
+        if (!node) return [];
+        const copy = node.cloneNode(true);
+        copy.querySelectorAll('script,style,textarea,input,button,select,[hidden],.hidden,.ui_copy_button,.contact_line_copy,.modulr-addr-btns,.modulr-age-badge').forEach(el => el.remove());
+        copy.querySelectorAll('br').forEach(el => el.replaceWith('\n'));
+        copy.querySelectorAll('div,p,li').forEach(el => { el.prepend('\n'); el.append('\n'); });
+        return copy.textContent.split(/\r?\n/).map(s => s.replace(/\s+/g,' ').trim()).filter(Boolean);
     }
 
-    function createCopyBtn(text, title) {
+    function ltoaAddress(node) {
+        const lines = ltoaLines(node);
+        if (/^france$/i.test(lines.at(-1) || '')) lines.pop();
+        const matches = lines.map(s => s.match(/^(\d{5})\s+(.+)$/u)).filter(Boolean);
+        const postal = matches.length === 1 && matches[0][0] === lines.at(-1) &&
+            /[\p{L}]/u.test(matches[0][2]) ? matches[0] : null;
+        return {
+            full: lines.join(', '), streets: postal ? lines.slice(0,-1) : [],
+            cp: postal?.[1] || '', city: postal?.[2] || ''
+        };
+    }
+
+    // Contact previews and related cards can repeat the primary card's IDs.
+    function fieldText(el) {
+        const text = ltoaLines(el).join(' ');
+        if (!text || /non renseigné/i.test(text) || text === '0') return '';
+        return text.replace(/^(\d{2}\/\d{2}\/\d{4})\s*\(?\d{1,3}\s*ans?\)?$/i, '$1');
+    }
+
+    function createCopyBtn(read, title, icon = 'copy') {
         const btn = document.createElement('button');
+        btn.type = 'button';
         btn.className = 'modulr-copy-btn';
         btn.setAttribute('data-modulr-copy', 'true');
-        btn.title = title || 'Copier';
-        btn.innerHTML = '<span class="fa fa-copy"></span>';
-        btn.onclick = function(e) {
+        btn.title = title;
+        btn.setAttribute('aria-label', title);
+        const glyph = document.createElement('span');
+        glyph.className = 'fa fa-' + icon;
+        btn.append(glyph);
+        btn.addEventListener('click', e => {
             e.preventDefault();
             e.stopPropagation();
-            const cleanedText = cleanText(text);
-            if (copyToClipboard(cleanedText)) {
-                btn.classList.add('copied');
-                btn.innerHTML = '<span class="fa fa-check"></span>';
-                showTooltip(btn, 'Copié !');
-                setTimeout(() => {
-                    btn.classList.remove('copied');
-                    btn.innerHTML = '<span class="fa fa-copy"></span>';
-                }, 1200);
+            const text = read();
+            try {
+                if (!text || !copyToClipboard(text)) return showTooltip(btn, 'Copie impossible');
+            } catch {
+                return showTooltip(btn, 'Copie impossible');
             }
-        };
+            btn.classList.add('copied');
+            glyph.className = 'fa fa-check';
+            showTooltip(btn, 'Copié !');
+            setTimeout(() => {
+                btn.classList.remove('copied');
+                glyph.className = 'fa fa-' + icon;
+            }, 1200);
+        });
         return btn;
     }
 
-    // ========== AJOUT DES BOUTONS ==========
-    function addCopyButtons() {
-        if (isProcessing) return;
-        isProcessing = true;
-
-        try {
-            // ===== EMAIL (dans vcard) =====
-            document.querySelectorAll('.vcard_bottom_line a[href*="documents_send.php?mode=email"]').forEach(el => {
-                if (el.nextElementSibling?.hasAttribute('data-modulr-copy')) return;
-                const email = el.getAttribute('title') || el.textContent.trim();
-                if (email && email.includes('@')) {
-                    el.after(createCopyBtn(email, 'Copier l\'email'));
-                }
-            });
-
-            // ===== TÉLÉPHONE (dans vcard) =====
-            document.querySelectorAll('.vcard_bottom_line a[href^="tel:"]').forEach(el => {
-                if (el.nextElementSibling?.hasAttribute('data-modulr-copy')) return;
-                const phone = el.textContent.trim();
-                if (phone) {
-                    el.after(createCopyBtn(phone, 'Copier le téléphone'));
-                }
-            });
-
-            // ===== ADRESSE (dans vcard) =====
-            document.querySelectorAll('.vcard .address_block_content').forEach(el => {
-                if (el.parentNode.querySelector('.modulr-addr-btns')) return;
-                const lines = el.innerHTML.split('<br>').map(l => l.replace(/<[^>]*>/g, '').trim()).filter(l => l && l !== 'FRANCE');
-                if (lines.length === 0) return;
-
-                const container = document.createElement('span');
-                container.className = 'modulr-addr-btns';
-
-                const btnAll = createCopyBtn(lines.join(', '), 'Copier l\'adresse complète');
-                container.appendChild(btnAll);
-
-                if (lines[0]) {
-                    const btnRue = createCopyBtn(lines[0], 'Copier la rue');
-                    btnRue.innerHTML = '<span class="fa fa-road"></span>';
-                    container.appendChild(btnRue);
-                }
-
-                if (lines[1]) {
-                    const cpMatch = lines[1].match(/^(\d{5})\s+(.+)$/);
-                    if (cpMatch) {
-                        const btnCP = createCopyBtn(cpMatch[1], 'Copier le code postal');
-                        btnCP.innerHTML = '<span class="fa fa-hashtag"></span>';
-                        container.appendChild(btnCP);
-
-                        const btnVille = createCopyBtn(cpMatch[2], 'Copier la ville');
-                        btnVille.innerHTML = '<span class="fa fa-map-marker-alt"></span>';
-                        container.appendChild(btnVille);
-                    }
-                }
-                el.parentNode.appendChild(container);
-            });
-
-            // ===== TOUS LES CHAMPS D'INFO (car_template_field) =====
-            document.querySelectorAll('.card_template_section .car_template_field').forEach(field => {
-                const label = field.querySelector('p.normal_fade');
-                const value = field.querySelector('p.medium_margin_bottom:not(.normal_fade)');
-
-                if (!label || !value) return;
-                if (value.querySelector('[data-modulr-copy]')) return;
-                if (field.querySelector('[data-modulr-copy]')) return;
-
-                const valueText = value.textContent.trim();
-                if (!valueText || valueText.includes('Non renseigné') || valueText === '0') return;
-
-                value.style.display = 'inline';
-                value.after(createCopyBtn(valueText, 'Copier'));
-            });
-
-            // ===== NOM COMPLET (vcard_name) =====
-            document.querySelectorAll('.vcard_name').forEach(el => {
-                if (el.querySelector('[data-modulr-copy]')) return;
-                const name = el.childNodes[0]?.textContent?.trim() || el.textContent.trim();
-                if (name) {
-                    el.appendChild(createCopyBtn(name, 'Copier le nom'));
-                }
-            });
-
-            // ===== RAISON SOCIALE (vcard_company_name) =====
-            document.querySelectorAll('.vcard_company_name').forEach(el => {
-                if (el.nextElementSibling?.hasAttribute('data-modulr-copy')) return;
-                const name = el.textContent.trim();
-                if (name) {
-                    el.after(createCopyBtn(name, 'Copier la raison sociale'));
-                }
-            });
-
-            // ===== DEVIS - Descriptif =====
-            document.querySelectorAll('.entity_info_block_1 td span.bold').forEach(span => {
-                if (span.nextElementSibling?.hasAttribute('data-modulr-copy')) return;
-                const text = span.textContent.trim();
-                if (text && text.length > 2) {
-                    span.after(createCopyBtn(text, 'Copier le descriptif'));
-                }
-            });
-
-            // ===== CONTRATS - Référence uniquement =====
-            document.querySelectorAll('#clients_policies_list .table_list tr.principal_row').forEach(tr => {
-                const cells = tr.querySelectorAll('td.clients_policies_list_row_policy');
-
-                cells.forEach(td => {
-                    const fadeSpan = td.querySelector('span.fade');
-                    if (!fadeSpan) return;
-                    if (td.querySelector('[data-modulr-copy]')) return;
-
-                    // La référence est le texte avant le <br>
-                    const refText = td.childNodes[0]?.textContent?.trim();
-
-                    if (refText && refText.length > 2) {
-                        // Bouton pour la référence seulement
-                        const btnRef = createCopyBtn(refText, 'Copier la référence');
-                        btnRef.style.marginLeft = '5px';
-
-                        const br = td.querySelector('br');
-                        if (br) {
-                            td.insertBefore(btnRef, br);
-                        } else {
-                            td.appendChild(btnRef);
-                        }
-                    }
-                });
-            });
-
-            // ===== CONTRATS - Descriptif (ligne du dessous) =====
-            document.querySelectorAll('#clients_policies_list tr.over_second_line td span.bold').forEach(span => {
-                if (span.nextElementSibling?.hasAttribute('data-modulr-copy')) return;
-                const text = span.textContent.trim();
-                if (text && text.length > 2) {
-                    span.after(createCopyBtn(text, 'Copier le descriptif'));
-                }
-            });
-
-        } finally {
-            isProcessing = false;
+    const slots = new WeakMap();
+    function sync(el, read, title, place = 'after') {
+        const old = slots.get(el);
+        const native = el.closest('.contact_line')?.querySelector('.contact_line_copy') ||
+            el.querySelector('.ui_copy_button,.contact_line_copy') ||
+            el.nextElementSibling?.matches('.ui_copy_button,.contact_line_copy') ||
+            old?.nextElementSibling?.matches('.ui_copy_button,.contact_line_copy');
+        if (native || !read()) {
+            old?.remove();
+            return;
         }
+        if (old?.isConnected && (place === 'after' ? old.previousElementSibling === el : el.contains(old))) return;
+        old?.remove();
+        const btn = createCopyBtn(() => el.isConnected ? read() : '', title);
+        slots.set(el, btn);
+        if (place === 'ref') el.insertBefore(btn, [...el.children].find(n => n.tagName === 'BR') || null);
+        else if (place === 'inside') el.append(btn);
+        else el.after(btn);
     }
 
-    // ========== INITIALISATION ==========
+    function syncAddress(el) {
+        const addr = ltoaAddress(el);
+        const buttons = [
+            ['full', "Copier l’adresse complète", 'copy', a => a.full],
+            ['street', 'Copier la rue', 'road', a => a.streets[0]],
+            ['cp', 'Copier le code postal', 'hashtag', a => a.cp],
+            ['city', 'Copier la ville', 'map-marker-alt', a => a.city]
+        ].filter(([, , , read]) => read(addr));
+        const signature = buttons.map(b => b[0]).join(' ');
+        const old = slots.get(el);
+        if (old?.isConnected && old.previousElementSibling === el && old.dataset.parts === signature) return;
+        old?.remove();
+        if (!buttons.length) return;
+        const group = document.createElement('span');
+        group.className = 'modulr-addr-btns';
+        group.dataset.parts = signature;
+        for (const [part,title,icon,read] of buttons) {
+            const btn = createCopyBtn(() => el.isConnected ? read(ltoaAddress(el)) : '', title, icon);
+            btn.dataset.part = part;
+            group.append(btn);
+        }
+        slots.set(el, group);
+        el.after(group);
+    }
+
+    function addCopyButtons() {
+        document.querySelectorAll('.modulr-addr-btns').forEach(n => {
+            if (slots.get(n.previousElementSibling) !== n) n.remove();
+        });
+        document.querySelectorAll('.vcard .address_block_content').forEach(syncAddress);
+        document.querySelectorAll('.vcard_bottom_line a[href*="documents_send.php"][href*="mode=email"],.vcard_bottom_line a[href^="mailto:"],.vcard_bottom_line a[href^="tel:"]').forEach(el => {
+            const phone = el.getAttribute('href').startsWith('tel:');
+            sync(el, () => {
+                const text = fieldText(el);
+                if (phone) return text || el.getAttribute('href').slice(4);
+                return [el.title,text,el.getAttribute('href').replace(/^mailto:/,'').split('?')[0]]
+                    .find(v => /^[^\s@]+@[^\s@]+$/.test(v)) || '';
+            }, phone ? 'Copier le téléphone' : 'Copier l’email');
+        });
+        document.querySelectorAll('.card_template_section :is(.car_template_field,.card_template_field)').forEach(field => {
+            const val = field.querySelector('p.medium_margin_bottom:not(.normal_fade)');
+            if (val && field.querySelector('p.normal_fade')) sync(val, () => fieldText(val), 'Copier');
+        });
+        document.querySelectorAll('.vcard_name,.vcard_company_name').forEach(el => {
+            const company = el.matches('.vcard_company_name');
+            sync(el, () => !company && el.firstChild?.nodeType === 3 && el.firstChild.textContent.trim() || fieldText(el),
+                company ? 'Copier la raison sociale' : 'Copier le nom', company ? 'after' : 'inside');
+        });
+        document.querySelectorAll('.entity_info_block_1 td span.bold,#clients_policies_list tr.over_second_line td span.bold')
+            .forEach(el => sync(el, () => fieldText(el), 'Copier le descriptif'));
+        document.querySelectorAll('#clients_policies_list tr.principal_row td.clients_policies_list_row_policy')
+            .forEach(el => sync(el, () => el.querySelector('br') ? ltoaLines(el)[0] : el.querySelector('span.fade') && el.firstChild?.textContent.trim(), 'Copier la référence', 'ref'));
+    }
+
     function init() {
-        addCopyButtons();
-
-        let timeout;
+        let timer;
         const observer = new MutationObserver(() => {
-            clearTimeout(timeout);
-            timeout = setTimeout(addCopyButtons, 300);
+            clearTimeout(timer);
+            timer = setTimeout(refresh, 120);
         });
-
-        observer.observe(document.body, {
-            childList: true,
-            subtree: true,
-            attributes: false,
-            characterData: false
-        });
-
-        document.addEventListener('click', (e) => {
-            if (e.target.closest('.entity_menu_item')) {
-                setTimeout(addCopyButtons, 400);
-            }
-        });
+        function refresh() {
+            observer.disconnect();
+            try { addCopyButtons(); }
+            finally { observer.observe(document.body, { childList: true, subtree: true, characterData: true }); }
+        }
+        refresh();
     }
-
-    if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', init);
-    } else {
-        init();
-    }
-
-    console.log('✅ Modulr Copy v3.2 chargé');
-
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});
+    else init();
 })();
